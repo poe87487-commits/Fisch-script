@@ -1,0 +1,1127 @@
+-- fisch hub v6.2 | rayfield + fisch modules + post-catch wait + robust sell
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local VirtualUser = game:GetService("VirtualUser")
+local LP = Players.LocalPlayer
+
+local ok_vim, VirtualInputManager = pcall(function()
+    return game:GetService("VirtualInputManager")
+end)
+if not ok_vim then VirtualInputManager = nil end
+
+-- ===== МОДУЛИ FISCH =====
+local client = ReplicatedStorage:WaitForChild("client")
+local legacyControllers = client:WaitForChild("legacyControllers")
+local shared = ReplicatedStorage:WaitForChild("shared")
+local modules = shared:WaitForChild("modules")
+local libraryFolder = modules:WaitForChild("library")
+local fishingFolder = modules:WaitForChild("fishing")
+
+local FishingRodController = require(legacyControllers:WaitForChild("FishingRodController"))
+local ReelController = require(legacyControllers:WaitForChild("ReelController"))
+local DataController = require(legacyControllers:WaitForChild("DataController"))
+local QuickAccessHandlers = legacyControllers:WaitForChild("QuickAccessController"):WaitForChild("TargetHandlers")
+local RodTargetHandler = require(QuickAccessHandlers:WaitForChild("rod"))
+local Backpack = require(client:WaitForChild("modules"):WaitForChild("ui"):WaitForChild("Backpack"))
+local LegacyLocalPlayerData = require(client:WaitForChild("modules"):WaitForChild("legacyLocalPlayerData"))
+local BiteTypes = require(fishingFolder:WaitForChild("BiteTypes"))
+local RodLibrary = require(libraryFolder:WaitForChild("rods"))
+local StatsFolder = LegacyLocalPlayerData.fetch():WaitForChild("Stats")
+local EquippedRodValue = StatsFolder:WaitForChild("rod")
+
+pcall(function() DataController.PlayerDataReplicator:WaitForLoaded() end)
+pcall(function() DataController.InventoryReplicator:WaitForLoaded() end)
+
+local RodState = BiteTypes.RodState
+local Events = ReplicatedStorage:WaitForChild("events")
+
+-- ===== КОНФИГ =====
+getgenv().FischHub = {
+    autoFish = false,
+    autoEquip = false,
+    catchSpeed = "Adaptive",
+    castPower = 85,
+    autoSell = false,
+    sellDelay = 15,
+    esp = false,
+    fly = false,
+    speed = 16,
+    flySpeed = 60,
+    antiStuck = true,
+    antiStuckSeconds = 18,
+    postCatchDelay = 2.0,
+    dismissCatch = true,
+}
+
+local State = { autoFish = false, thread = 0, autoEquip = false, equipThread = 0 }
+
+local Runtime = {
+    lastCast = 0, castStartedAt = 0, cooldownUntil = 0,
+    sawShake = false, sawReel = false,
+    lastShakeClickAt = 0, lastShakeVisibleAt = 0, shakeClicks = 0,
+    castInputHeld = false, castInputMethod = nil, castTool = nil, castX = nil, castY = nil,
+    castAttempt = 0, castPointOffset = 0, lastFastFinish = nil,
+    phase = "Idle", method = "Idle",
+    catchFinishedAt = 0, postCatchLogged = false,
+    lastCatchClickAt = 0,
+}
+
+-- ===== УТИЛИТЫ =====
+local function getChar() return LP.Character end
+local function getEquippedTool()
+    local c = getChar()
+    return c and c:FindFirstChildOfClass("Tool")
+end
+
+local function getOwnedRods()
+    local out = {}
+    pcall(function()
+        DataController.PlayerDataReplicator:WaitForLoaded()
+        local rods = DataController.PlayerDataReplicator:Index({"Rods"}) or {}
+        for name in pairs(rods) do
+            if type(name) == "string" and type(RodLibrary[name]) == "table" then
+                table.insert(out, name)
+            end
+        end
+    end)
+    if #out == 0 then return {"No Rods"} end
+    table.sort(out)
+    return out
+end
+
+local function rodScore(name)
+    local d = RodLibrary[name]
+    if type(d) ~= "table" then return -math.huge end
+    return (tonumber(d.Luck) or 0) * 1000
+        + (tonumber(d.LureSpeed) or 0) * 10
+        + (tonumber(d.Resilience) or 0)
+        + (tonumber(d.Control) or 0) * 100
+end
+
+local function findBestRod()
+    local best, bestScore = nil, -math.huge
+    for _, name in ipairs(getOwnedRods()) do
+        if name ~= "No Rods" then
+            local s = rodScore(name)
+            if s > bestScore then best, bestScore = name, s end
+        end
+    end
+    return best
+end
+
+local function findRodTool(name)
+    local c = getChar()
+    if c then
+        local t = c:FindFirstChild(name)
+        if t and t:IsA("Tool") then return t end
+    end
+    local bp = LP:FindFirstChildOfClass("Backpack")
+    if bp then
+        local t = bp:FindFirstChild(name)
+        if t and t:IsA("Tool") then return t end
+    end
+    return nil
+end
+
+local function isRodEquipped(name)
+    local tool = getEquippedTool()
+    return tool ~= nil and tool.Name == name
+end
+
+local equipping = false
+local function equipRod(name)
+    if not name or name == "No Rods" or type(RodLibrary[name]) ~= "table" then return false end
+    if isRodEquipped(name) then return true end
+    if equipping then return false end
+    equipping = true
+    local ok
+    if EquippedRodValue.Value == name then
+        ok = pcall(function() Backpack.equipRod() end)
+    else
+        ok = pcall(function() RodTargetHandler.Select(name) end)
+    end
+    if not ok then equipping = false; return false end
+    local deadline = os.clock() + 3
+    while os.clock() < deadline do
+        if isRodEquipped(name) then equipping = false; return true end
+        task.wait(0.05)
+    end
+    equipping = false
+    return isRodEquipped(name)
+end
+
+local function getTargetRod()
+    local tool = getEquippedTool()
+    if tool and type(RodLibrary[tool.Name]) == "table" then return tool.Name end
+    local t = EquippedRodValue.Value
+    if t and t ~= "" and t ~= "None" and type(RodLibrary[t]) == "table" then return t end
+    return findBestRod()
+end
+
+local function ensureRod()
+    local t = getTargetRod()
+    return t ~= nil and equipRod(t)
+end
+
+-- ===== REEL ASSIST =====
+local reelBindName = "FischHubReel_" .. tostring(math.random(100000, 999999))
+
+local function handleReelAssist()
+    if not State.autoFish then return end
+    local Reel = ReelController.ActiveReel
+    if not Reel or Reel.active == false then return end
+    if type(Reel.fishPosition) == "number" then
+        Reel.barPosition = math.clamp(Reel.fishPosition, 0, 1)
+    end
+    if Reel.core and Reel.core.rod then
+        Reel.core.rod.CurrentVelocity = 0
+        Reel.core.rod.CurrentAcceleration = 0
+    end
+    Reel.perfect = true
+    if getgenv().FischHub.catchSpeed == "Fast" and Reel.ready then
+        local marker = tostring(Reel.base_seed or Reel.start or Reel)
+        if Runtime.lastFastFinish ~= marker then
+            Runtime.lastFastFinish = marker
+            local thread = State.thread
+            task.delay(0.30, function()
+                if State.autoFish and State.thread == thread
+                    and getgenv().FischHub.catchSpeed == "Fast"
+                    and ReelController.ActiveReel == Reel and Reel.active then
+                    pcall(Reel.EndMinigame, Reel, true)
+                end
+            end)
+        end
+    end
+end
+
+pcall(function()
+    RunService:BindToRenderStep(reelBindName, Enum.RenderPriority.Last.Value, handleReelAssist)
+end)
+
+-- ===== ВИЗУАЛЬНАЯ ПРОВЕРКА =====
+local ignoreGuiNames = {
+    hud = true, touchgui = true, emotewheel = true, friends = true,
+    challenges = true, currentserverboosts = true, cutscene = true,
+    relicsplayer = true, lowoxygen = true, heattemperature = true,
+    frosttemperature = true, billionaire = true, ftuecontroller = true,
+    eggopeninfo = true, pilgrimtracker = true, serverbrowser = true,
+    shakeui = true,
+}
+
+local function isOwnGuiName(n)
+    n = tostring(n):lower()
+    return n:find("rayfield") or n:find("fischhub") or n:find("orion") or n:find("delta")
+end
+
+local function isGuiVisible(obj)
+    if not obj or not obj:IsA("GuiObject") then return false end
+    if obj.AbsoluteSize.X <= 1 or obj.AbsoluteSize.Y <= 1 then return false end
+    local cur = obj
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    while cur and cur ~= pg do
+        if cur:IsA("GuiObject") and cur.Visible == false then return false end
+        if cur:IsA("LayerCollector") and cur.Enabled == false then return false end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function getShakeGui()
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local g = pg:FindFirstChild("shakeui")
+    if not g then return nil end
+    if g:IsA("LayerCollector") and g.Enabled == false then return nil end
+    Runtime.lastShakeVisibleAt = os.clock()
+    return g
+end
+
+local function findShakeButton()
+    local g = getShakeGui()
+    if not g then return nil end
+    local safe = g:FindFirstChild("safezone")
+    if not safe then return nil end
+    for _, o in ipairs(safe:GetChildren()) do
+        if o:IsA("GuiButton") and isGuiVisible(o) then return o end
+    end
+    return nil
+end
+
+local function getSafeWorldClickPos()
+    local cam = workspace.CurrentCamera
+    if not cam then return 800, 600 end
+    local size = cam.ViewportSize
+    local points = {{.82,.78},{.82,.60},{.70,.72},{.48,.78},{.85,.36},{.68,.28},{.92,.48}}
+    local offset = Runtime.castPointOffset or 0
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    for i = 1, #points do
+        local p = points[(i + offset - 1) % #points + 1]
+        local x, y = math.floor(size.X * p[1]), math.floor(size.Y * p[2])
+        local blocked = false
+        if pg then
+            local ok, objs = pcall(pg.GetGuiObjectsAtPosition, pg, x, y)
+            if ok then
+                for _, o in ipairs(objs) do
+                    if isGuiVisible(o) and (o:IsA("GuiButton") or o:IsA("TextBox") or o.Active) then
+                        blocked = true; break
+                    end
+                end
+            end
+        end
+        if not blocked then return x, y end
+    end
+    return math.floor(size.X * 0.82), math.floor(size.Y * 0.78)
+end
+
+local function sendLocalMouse(x, y, down)
+    x, y = math.floor(tonumber(x) or 0), math.floor(tonumber(y) or 0)
+    if VirtualInputManager then
+        local ok = pcall(function()
+            VirtualInputManager:SendMouseMoveEvent(x, y, game)
+            VirtualInputManager:SendMouseButtonEvent(x, y, 0, down == true, game, 0)
+        end)
+        if ok then Runtime.method = "VIM"; return true end
+    end
+    if VirtualUser then
+        local cam = workspace.CurrentCamera
+        local cf = cam and cam.CFrame or CFrame.new()
+        local ok = pcall(function()
+            VirtualUser:CaptureController()
+            if down then VirtualUser:Button1Down(Vector2.new(x, y), cf)
+            else VirtualUser:Button1Up(Vector2.new(x, y), cf) end
+        end)
+        if ok then Runtime.method = "VU"; return true end
+    end
+    return false
+end
+
+-- ===== CATCH POPUP =====
+local catchKeywords = {"collect","claim","continue","dismiss","confirm","got it","caught","ok","close","next","done","cool","keep","accept"}
+
+local function clickButtonVIM(btn)
+    local p, s = btn.AbsolutePosition, btn.AbsoluteSize
+    local x, y = p.X + s.X * 0.5, p.Y + s.Y * 0.5
+    if VirtualInputManager then
+        pcall(function()
+            VirtualInputManager:SendMouseMoveEvent(x, y, game)
+            task.wait()
+            VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+            task.wait(0.04)
+            VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+        end)
+        return true
+    end
+    return sendLocalMouse(x, y, true) and (task.wait(0.04) or sendLocalMouse(x, y, false))
+end
+
+local function scanCatchPopup()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return nil, false end
+    local popupGui = nil
+    local targetBtn = nil
+
+    for _, g in ipairs(pg:GetChildren()) do
+        if g:IsA("ScreenGui") and g.Enabled and not ignoreGuiNames[g.Name:lower()] and not isOwnGuiName(g.Name) then
+            local gn = g.Name:lower()
+            local looksCatch = gn:find("catch") or gn:find("caught") or gn:find("result")
+                or gn:find("reward") or gn:find("popup") or gn:find("fishresult") or gn:find("fishpop")
+
+            for _, d in ipairs(g:GetDescendants()) do
+                if d:IsA("GuiButton") and isGuiVisible(d) then
+                    local txt = ""
+                    pcall(function() if d:IsA("TextButton") then txt = d.Text end end)
+                    local combo = (d.Name .. " " .. txt):lower()
+                    if not combo:find("sell") and not combo:find("buy") and not combo:find("shop") then
+                        for _, kw in ipairs(catchKeywords) do
+                            if combo:find(kw, 1, true) then
+                                targetBtn = d
+                                popupGui = g
+                                break
+                            end
+                        end
+                    end
+                end
+                if targetBtn then break end
+            end
+
+            if not targetBtn and looksCatch then
+                for _, d in ipairs(g:GetDescendants()) do
+                    if d:IsA("GuiObject") and isGuiVisible(d) then
+                        popupGui = g
+                        break
+                    end
+                end
+            end
+        end
+        if targetBtn then break end
+    end
+
+    return targetBtn, popupGui ~= nil, popupGui and popupGui.Name
+end
+
+local function dismissCatchPopup()
+    local btn, visible, guiName = scanCatchPopup()
+    if not visible then return false end
+    local now = os.clock()
+    if now - Runtime.lastCatchClickAt > 0.35 then
+        if btn then
+            clickButtonVIM(btn)
+            Runtime.lastCatchClickAt = now
+        elseif VirtualInputManager then
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Space, false, game)
+                task.wait(0.02)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Space, false, game)
+            end)
+            Runtime.lastCatchClickAt = now
+        end
+    end
+    return true
+end
+
+-- ===== ВВОД КАСТА =====
+local function releaseCastInput()
+    if not Runtime.castInputHeld then return true end
+    local method, tool = Runtime.castInputMethod, Runtime.castTool
+    local x, y = Runtime.castX, Runtime.castY
+    Runtime.castInputHeld = false
+    Runtime.castInputMethod, Runtime.castTool = nil, nil
+    local ok = false
+    if method == "Tool" and tool then
+        ok = pcall(tool.Deactivate, tool)
+    elseif method == "VIM" and VirtualInputManager then
+        ok = pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0) end)
+    elseif method == "VU" and VirtualUser then
+        ok = pcall(function()
+            local cam = workspace.CurrentCamera
+            VirtualUser:Button1Up(Vector2.new(x, y), cam and cam.CFrame or CFrame.new())
+        end)
+    end
+    if not ok and method ~= "Tool" and x and y then ok = sendLocalMouse(x, y, false) end
+    return ok
+end
+
+local function beginCastInput(method, tool, x, y, thread)
+    if method ~= "Tool" and not x then return false end
+    if method == "VIM" then
+        if not VirtualInputManager then return false end
+        pcall(function() VirtualInputManager:SendMouseMoveEvent(x, y, game) end)
+        RunService.Heartbeat:Wait()
+    end
+    if not State.autoFish or State.thread ~= thread then return false end
+    local ok = false
+    if method == "VIM" then
+        ok = pcall(function() VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0) end)
+    elseif method == "VU" and VirtualUser then
+        ok = pcall(function()
+            local cam = workspace.CurrentCamera
+            VirtualUser:CaptureController()
+            VirtualUser:Button1Down(Vector2.new(x, y), cam and cam.CFrame or CFrame.new())
+        end)
+    elseif method == "Tool" and tool and tool.Parent == LP.Character then
+        ok = pcall(tool.Activate, tool)
+    end
+    if ok then
+        Runtime.castInputHeld = true
+        Runtime.castInputMethod = method
+        Runtime.castTool = tool
+        Runtime.castX, Runtime.castY = x, y
+    end
+    return ok
+end
+
+local function clickShakeButton()
+    if not getShakeGui() then return false end
+    local now = os.clock()
+    if now - Runtime.lastShakeClickAt < 0.28 then return true end
+    local ok = false
+    if VirtualInputManager then
+        ok = pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
+            task.wait(0.015)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
+        end)
+    end
+    if not ok then
+        local btn = findShakeButton()
+        if btn then
+            local p, s = btn.AbsolutePosition, btn.AbsoluteSize
+            local x, y = p.X + s.X * 0.5, p.Y + s.Y * 0.5
+            local d = sendLocalMouse(x, y, true); task.wait(0.02); local u = sendLocalMouse(x, y, false)
+            ok = d and u
+        end
+    end
+    if ok then
+        Runtime.lastShakeClickAt = os.clock()
+        Runtime.shakeClicks += 1
+        Runtime.phase = "Shaking (" .. tostring(Runtime.shakeClicks) .. ")"
+        return true
+    end
+    return false
+end
+
+-- ===== ШКАЛА СИЛЫ =====
+local function captureTallGuis()
+    local res = {}
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    if not pg then return res end
+    for _, o in ipairs(pg:GetDescendants()) do
+        if o:IsA("GuiObject") then
+            local s = o.AbsoluteSize
+            if s.Y >= 70 and s.Y <= 420 and s.X >= 3 and s.X <= 70 and s.Y >= s.X * 3.0 and isGuiVisible(o) then
+                res[o] = true
+            end
+        end
+    end
+    return res
+end
+
+local function scoreCastMeter(o, baseline)
+    if not o or not o.Parent then return -1 end
+    local s = o.AbsoluteSize
+    if s.Y < 70 or s.Y > 420 or s.X < 3 or s.X > 70 or s.Y < s.X * 3.0 then return -1 end
+    if not isGuiVisible(o) then return -1 end
+    local score = baseline and baseline[o] and 0 or 12
+    local n = tostring(o.Name):lower()
+    for _, key in ipairs({"cast", "power", "charge", "meter", "bar"}) do
+        if n:find(key, 1, true) then score += 7 end
+    end
+    if o:FindFirstChildWhichIsA("GuiObject", true) then score += 2 end
+    return score
+end
+
+local function findCastMeter(baseline, timeout, running)
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    if not pg then return nil end
+    local deadline = os.clock() + (timeout or 0.55)
+    local best, bestScore
+    repeat
+        if not running() then return nil end
+        best, bestScore = nil, -1
+        for _, o in ipairs(pg:GetDescendants()) do
+            if o:IsA("GuiObject") then
+                local sc = scoreCastMeter(o, baseline)
+                if sc > bestScore then best, bestScore = o, sc end
+            end
+        end
+        if best and bestScore >= 10 then return best end
+        task.wait(0.075)
+    until os.clock() >= deadline
+    return nil
+end
+
+local function getCastMeterRatio(meter, prev)
+    if not meter or not meter.Parent or not isGuiVisible(meter) then return nil end
+    local h = math.max(1, meter.AbsoluteSize.Y)
+    local best = nil
+    local full = false
+    for _, o in ipairs(meter:GetDescendants()) do
+        if o:IsA("GuiObject") and isGuiVisible(o) then
+            local s = o.AbsoluteSize
+            if s.Y >= 2 and s.Y <= h * 1.05 and s.X >= math.max(2, meter.AbsoluteSize.X * 0.22) then
+                local r = math.clamp(s.Y / h, 0, 1)
+                if prev and prev[o] and prev[o] < 0.995 and prev[o] >= 0.70 and r >= 0.995 then
+                    full = true
+                end
+                if prev then prev[o] = r end
+                if r < 0.995 and (not best or r > best) then best = r end
+            end
+        end
+    end
+    if full then return 1 end
+    if not best then
+        local p = meter.Parent
+        if p and p:IsA("GuiObject") and p.AbsoluteSize.Y > meter.AbsoluteSize.Y + 2 then
+            best = math.clamp(meter.AbsoluteSize.Y / math.max(1, p.AbsoluteSize.Y), 0, 1)
+        end
+    end
+    return best
+end
+
+local function holdUntilCastPower(targetPower, baseline, thread)
+    local function running()
+        return State.autoFish and State.thread == thread and Runtime.castInputHeld
+    end
+    local target = math.clamp((tonumber(targetPower) or 85) / 100, 0.10, 1.00)
+    local meter = findCastMeter(baseline, 0.50, running)
+    if meter then
+        local deadline = os.clock() + 1.65
+        local prev = {}
+        while os.clock() < deadline and running() do
+            local r = getCastMeterRatio(meter, prev)
+            if r and r >= target - 0.012 then return true end
+            task.wait(0.012)
+        end
+    end
+    local fb = os.clock() + 0.10 + 0.78 * target
+    while running() and os.clock() < fb do task.wait(0.025) end
+    return false
+end
+
+local function getLiveRodState()
+    local tool = getEquippedTool()
+    local v = tool and tool:FindFirstChild("values")
+    local sv = v and v:FindFirstChild("state")
+    if sv and tonumber(sv.Value) then return tonumber(sv.Value) end
+    local rod = FishingRodController:GetRod()
+    return rod and tonumber(rod.State) or nil
+end
+
+-- ===== CAST =====
+local function performCast()
+    local target = getTargetRod()
+    if not target or target == "" or target == "None" or target == "No Rods" then
+        Runtime.phase = "No rod"; Runtime.method = "Waiting for rod"; return false
+    end
+    if not isRodEquipped(target) then
+        Runtime.phase = "Equipping rod"
+        if not equipRod(target) then Runtime.method = "Equip waiting"; return false end
+    end
+    local tool = findRodTool(target)
+    if not tool or tool.Parent ~= LP.Character then
+        Runtime.method = "Rod tool unavailable"; Runtime.phase = "Waiting for rod tool"; return false
+    end
+    if UIS:GetFocusedTextBox() then
+        Runtime.phase = "Typing"; Runtime.method = "Paused"; return false
+    end
+    local initialState = getLiveRodState()
+    if initialState and (initialState == RodState.Searching or initialState == RodState.Luring) then
+        Runtime.castStartedAt = os.clock()
+        Runtime.phase = "Waiting for SHAKE"; Runtime.method = "Rod already active"
+        return true
+    end
+    local methods = {}
+    if VirtualInputManager then table.insert(methods, "VIM") end
+    table.insert(methods, "Tool")
+    if VirtualUser then table.insert(methods, "VU") end
+    local index = (Runtime.castAttempt or 0) % #methods + 1
+    local method = methods[index]
+    local x, y = getSafeWorldClickPos()
+    local baseline = captureTallGuis()
+    Runtime.phase = "Charging " .. tostring(getgenv().FischHub.castPower) .. "%"
+    Runtime.method = method
+    Runtime.shakeClicks = 0; Runtime.lastShakeClickAt = 0
+    Runtime.sawShake, Runtime.sawReel = false, false
+    local thread = State.thread
+    if not beginCastInput(method, tool, x, y, thread) then
+        Runtime.castAttempt = index; Runtime.castPointOffset += 1
+        Runtime.cooldownUntil = os.clock() + 0.25
+        Runtime.phase = "Cast input failed"; Runtime.method = method .. " - retry"
+        return false
+    end
+    holdUntilCastPower(getgenv().FischHub.castPower, baseline, thread)
+    releaseCastInput()
+    local deadline = os.clock() + 1.25
+    local lastLive
+    repeat
+        if not State.autoFish or State.thread ~= thread then return false end
+        local live = getLiveRodState(); lastLive = live
+        local reel = ReelController.ActiveReel
+        if getShakeGui() or (reel and reel.active ~= false)
+            or (live and live ~= RodState.Equipped and live ~= RodState.Casting
+                and (live ~= initialState or live == RodState.Searching or live == RodState.Luring)) then
+            Runtime.castStartedAt = os.clock()
+            Runtime.phase = "Waiting for SHAKE"
+            Runtime.castAttempt = index - 1
+            return true
+        end
+        task.wait(0.05)
+    until os.clock() >= deadline
+    Runtime.castAttempt = index; Runtime.castPointOffset += 1
+    Runtime.cooldownUntil = os.clock() + 0.35
+    Runtime.phase = "Throw not registered"
+    return false
+end
+
+local function resetStuckCast(reason)
+    releaseCastInput()
+    local live = getLiveRodState()
+    if live and live ~= RodState.Equipped then
+        local x, y = getSafeWorldClickPos()
+        if x then
+            sendLocalMouse(x, y, true); task.wait(0.035); sendLocalMouse(x, y, false)
+        end
+    end
+    Runtime.castStartedAt = 0
+    Runtime.sawShake, Runtime.sawReel = false, false
+    Runtime.cooldownUntil = os.clock() + 0.55
+    Runtime.phase = "Anti-stuck reset"
+    Runtime.method = tostring(reason or "No progress") .. " - recast"
+end
+
+-- ===== AUTO FISH STEP с post-catch =====
+local function autoFishStep()
+    local now = os.clock()
+    local target = getTargetRod()
+    if not target or target == "" or target == "None" or target == "No Rods" then
+        Runtime.phase = "No rod"; Runtime.method = "Waiting"; return
+    end
+
+    -- POST-CATCH ФАЗА
+    if Runtime.catchFinishedAt > 0 then
+        local elapsed = now - Runtime.catchFinishedAt
+        local cfg = getgenv().FischHub
+        local popupVisible = false
+        if cfg.dismissCatch then
+            popupVisible = dismissCatchPopup()
+        end
+        local rodState = getLiveRodState()
+        local rodIdle = (rodState == nil) or (rodState == RodState.Equipped)
+        local reel = ReelController.ActiveReel
+        local reelActive = reel and reel.active ~= false
+        local shakeActive = getShakeGui() ~= nil
+        local minDelay = tonumber(cfg.postCatchDelay) or 2.0
+        local timeout = math.max(minDelay + 3.0, 6.0)
+
+        if not Runtime.postCatchLogged then
+            Runtime.postCatchLogged = true
+            print("[FischHub] catch finished, rod state:", tostring(rodState))
+        end
+
+        if (elapsed >= minDelay and not popupVisible and not reelActive and not shakeActive and rodIdle)
+            or elapsed >= timeout then
+            Runtime.catchFinishedAt = 0
+            Runtime.postCatchLogged = false
+            Runtime.cooldownUntil = now + 0.2
+            Runtime.phase = "Cast ready"
+            Runtime.method = "Post-catch done"
+            return
+        end
+        Runtime.phase = popupVisible and "Dismissing catch popup" or ("Post-catch " .. string.format("%.1f", elapsed))
+        Runtime.method = "Waiting after catch"
+        return
+    end
+
+    if not isRodEquipped(target) then
+        releaseCastInput()
+        Runtime.phase = "Equipping rod"
+        if ensureRod() then Runtime.method = "Equipped via module"
+        else Runtime.method = "Equip waiting" end
+        return
+    end
+
+    local reel = ReelController.ActiveReel
+    if reel and reel.active ~= false then
+        releaseCastInput(); Runtime.sawReel = true
+        Runtime.phase = "Reeling"; handleReelAssist(); return
+    end
+
+    if Runtime.sawReel then
+        Runtime.sawReel, Runtime.sawShake = false, false
+        Runtime.castStartedAt = 0
+        Runtime.catchFinishedAt = now
+        Runtime.postCatchLogged = false
+        Runtime.phase = "Catch finished"
+        Runtime.method = "Post-catch wait"
+        return
+    end
+
+    local shakeGui = getShakeGui()
+    if shakeGui then
+        releaseCastInput(); Runtime.sawShake = true
+        Runtime.phase = "Shaking"; clickShakeButton(); return
+    end
+
+    if Runtime.sawShake then
+        Runtime.phase = "Waiting for reel"
+        if now - Runtime.lastShakeVisibleAt < 3.5 then return end
+    end
+
+    if now < Runtime.cooldownUntil then Runtime.phase = "Cooldown"; return end
+
+    if Runtime.castStartedAt > 0 then
+        local elapsed = now - Runtime.castStartedAt
+        local live = getLiveRodState()
+        if getgenv().FischHub.antiStuck then
+            if elapsed >= 3.0 and live and (live == RodState.Equipped or live == RodState.Casting) then
+                resetStuckCast("Throw did not register"); return
+            end
+            if elapsed >= math.max(8, tonumber(getgenv().FischHub.antiStuckSeconds) or 18) then
+                resetStuckCast("No SHAKE/reel progress"); return
+            end
+        else
+            if elapsed >= 35 then
+                Runtime.castStartedAt = 0; Runtime.sawShake = false
+                Runtime.method = "Cast timed out"
+            else
+                Runtime.phase = Runtime.sawShake and "Waiting for reel" or "Waiting for SHAKE"
+                return
+            end
+        end
+        Runtime.phase = Runtime.sawShake and "Waiting for reel" or "Waiting for SHAKE"
+        return
+    end
+
+    performCast()
+end
+
+local function setAutoFish(v)
+    State.autoFish = v; getgenv().FischHub.autoFish = v
+    State.thread += 1; local thread = State.thread
+    releaseCastInput()
+    Runtime.lastCast = 0; Runtime.castAttempt = 0; Runtime.castPointOffset = 0
+    Runtime.lastFastFinish = nil
+    Runtime.phase = v and "Starting" or "Idle"
+    Runtime.castStartedAt = 0; Runtime.cooldownUntil = 0
+    Runtime.sawShake, Runtime.sawReel = false, false
+    Runtime.lastShakeClickAt = 0; Runtime.shakeClicks = 0
+    Runtime.catchFinishedAt = 0; Runtime.postCatchLogged = false
+    if not v then return end
+    task.spawn(function()
+        ensureRod()
+        while State.autoFish and State.thread == thread do
+            local ok, err = pcall(autoFishStep)
+            if not ok then
+                if State.thread == thread then
+                    releaseCastInput()
+                    Runtime.phase = "Fishing error"; Runtime.method = tostring(err)
+                end
+                warn("[FischHub]", err)
+            end
+            task.wait(ok and 0.08 or 0.2)
+        end
+    end)
+end
+
+local function setAutoEquip(v)
+    State.autoEquip = v; getgenv().FischHub.autoEquip = v
+    State.equipThread += 1; local thread = State.equipThread
+    if not v then return end
+    task.spawn(function()
+        while State.autoEquip and State.equipThread == thread do
+            local target = getTargetRod()
+            if target and target ~= "" and target ~= "None" and not isRodEquipped(target) then
+                pcall(equipRod, target)
+            end
+            task.wait(0.45)
+        end
+    end)
+end
+
+-- ===== ПРОДАЖА =====
+local function findMerchant()
+    for _, o in ipairs(workspace:GetDescendants()) do
+        if (o:IsA("Model") or o:IsA("Part")) and not o:IsDescendantOf(LP.Character) then
+            local n = o.Name:lower()
+            if n:find("merchant") or n:find("shop") or n:find("seller") or n:find("trader")
+               or n:find("glorp") or n:find("shark") or n:find("sell") then
+                return o
+            end
+        end
+    end
+    return nil
+end
+
+local function teleportTo(obj)
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp or not obj then return end
+    local part = obj:IsA("Model") and (obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")) or obj
+    if part then hrp.CFrame = part.CFrame * CFrame.new(0, 0, 4) end
+end
+
+local function findPrompt(obj)
+    if not obj then return nil end
+    for _, d in ipairs(obj:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then return d end
+    end
+    return nil
+end
+
+local function triggerPrompt(prompt)
+    if not prompt then return false end
+    if fireproximityprompt then
+        pcall(fireproximityprompt, prompt)
+        return true
+    end
+    local ok = pcall(function()
+        prompt.HoldDuration = 0
+        prompt:InputHoldBegin()
+        task.wait(0.05)
+        prompt:InputHoldEnd()
+    end)
+    return ok
+end
+
+local function clickSellButtons()
+    local pg = LP:FindFirstChild("PlayerGui")
+    if not pg then return false end
+    local clicked = false
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiButton") and d.Visible then
+            local txt = (d:IsA("TextButton") and d.Text or "")
+            local n = (d.Name .. " " .. txt):lower()
+            if (n:find("sell") or n:find("confirm") or n:find("yes")) and not n:find("sell all now") then
+                local p, s = d.AbsolutePosition, d.AbsoluteSize
+                local x, y = p.X + s.X/2, p.Y + s.Y/2
+                if VirtualInputManager then
+                    VirtualInputManager:SendMouseMoveEvent(x, y, game)
+                    task.wait()
+                    VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 0)
+                    task.wait(0.05)
+                    VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 0)
+                    clicked = true
+                end
+            end
+        end
+    end
+    return clicked
+end
+
+local function sellAll()
+    local fired = 0
+    for _, ev in ipairs(Events:GetDescendants()) do
+        if ev:IsA("RemoteEvent") or ev:IsA("RemoteFunction") then
+            local n = ev.Name:lower()
+            if n:find("sell") then
+                local ok = pcall(function()
+                    if ev:IsA("RemoteEvent") then ev:FireServer() else ev:InvokeServer() end
+                end)
+                if ok then fired += 1 end
+            end
+        end
+    end
+    print("[FischHub] sell remotes fired:", fired)
+
+    local merchant = findMerchant()
+    if merchant then
+        print("[FischHub] merchant:", merchant:GetFullName())
+        teleportTo(merchant)
+        task.wait(0.3)
+        local prompt = findPrompt(merchant)
+        if prompt then
+            print("[FischHub] prompt triggered")
+            triggerPrompt(prompt)
+        end
+        task.wait(0.5)
+    end
+
+    local clicked = clickSellButtons()
+    print("[FischHub] sell buttons clicked:", clicked)
+end
+
+task.spawn(function()
+    while task.wait(1) do
+        if getgenv().FischHub.autoSell then
+            sellAll()
+            task.wait(getgenv().FischHub.sellDelay)
+        end
+    end
+end)
+
+-- ===== WALKSPEED =====
+RunService.RenderStepped:Connect(function()
+    if getgenv().FischHub.fly then return end
+    local c = LP.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    if h and h.WalkSpeed ~= getgenv().FischHub.speed then
+        pcall(function() h.WalkSpeed = getgenv().FischHub.speed end)
+    end
+end)
+
+-- ===== ESP =====
+local espParent = (gethui and gethui()) or game:GetService("CoreGui")
+local espCache = {}
+local espTargets = {"Chest","Crate","Safe","Boss","Cthulhu","Megalodon","Shark","Relic","Egg","Merchant"}
+
+local function ensureESP(obj, part)
+    local e = espCache[obj]
+    if e and e.bb and e.bb.Parent then
+        if e.part ~= part then e.part = part; e.bb.Adornee = part end
+        return e
+    end
+    local bb = Instance.new("BillboardGui")
+    bb.Name = "FH_ESP"; bb.Size = UDim2.new(0, 140, 0, 32)
+    bb.StudsOffset = Vector3.new(0, 3, 0); bb.AlwaysOnTop = true
+    bb.Adornee = part; bb.Parent = espParent
+    local tl = Instance.new("TextLabel")
+    tl.Size = UDim2.new(1, 0, 1, 0); tl.BackgroundTransparency = 1
+    tl.TextColor3 = Color3.fromRGB(255, 90, 90); tl.TextStrokeTransparency = 0
+    tl.TextScaled = true; tl.Parent = bb
+    e = {bb = bb, label = tl, part = part, name = obj.Name}
+    espCache[obj] = e
+    return e
+end
+
+local function clearESP()
+    for obj, e in pairs(espCache) do
+        if e.bb then e.bb:Destroy() end
+        espCache[obj] = nil
+    end
+end
+
+task.spawn(function()
+    while task.wait(2) do
+        if not getgenv().FischHub.esp then clearESP() continue end
+        for _, o in ipairs(workspace:GetDescendants()) do
+            pcall(function()
+                if o:IsA("Model") or o:IsA("Part") then
+                    local hit = false
+                    for _, t in ipairs(espTargets) do
+                        if o.Name:lower():find(t:lower()) then hit = true break end
+                    end
+                    if hit then
+                        local part = o:IsA("Model") and (o.PrimaryPart or o:FindFirstChildWhichIsA("BasePart")) or o
+                        if part then ensureESP(o, part) end
+                    end
+                end
+            end)
+        end
+    end
+end)
+
+RunService.RenderStepped:Connect(function()
+    if not getgenv().FischHub.esp then return end
+    local c = LP.Character
+    local hrp = c and c:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    for obj, e in pairs(espCache) do
+        if not e.part or not e.part.Parent then
+            if e.bb then e.bb:Destroy() end
+            espCache[obj] = nil
+        else
+            local d = (e.part.Position - hrp.Position).Magnitude
+            e.label.Text = string.format("%s [%d]", e.name, math.floor(d))
+        end
+    end
+end)
+
+-- ===== FLY =====
+local flyConn
+local function startFly()
+    local c = LP.Character
+    if not c then return end
+    local hrp = c:FindFirstChild("HumanoidRootPart")
+    local h = c:FindFirstChildOfClass("Humanoid")
+    if not hrp or not h then return end
+    pcall(function() hrp:SetNetworkOwner(LP) end)
+    h.PlatformStand = true
+    if flyConn then flyConn:Disconnect() end
+    flyConn = RunService.RenderStepped:Connect(function(dt)
+        if not getgenv().FischHub.fly then return end
+        local c2 = LP.Character
+        local hrp2 = c2 and c2:FindFirstChild("HumanoidRootPart")
+        local h2 = c2 and c2:FindFirstChildOfClass("Humanoid")
+        if not hrp2 or not h2 then return end
+        pcall(function() hrp2:SetNetworkOwner(LP) end)
+        h2.PlatformStand = true
+        local dir = Vector3.zero
+        if UIS:IsKeyDown(Enum.KeyCode.W) then dir += workspace.CurrentCamera.CFrame.LookVector end
+        if UIS:IsKeyDown(Enum.KeyCode.S) then dir -= workspace.CurrentCamera.CFrame.LookVector end
+        if UIS:IsKeyDown(Enum.KeyCode.A) then dir -= workspace.CurrentCamera.CFrame.RightVector end
+        if UIS:IsKeyDown(Enum.KeyCode.D) then dir += workspace.CurrentCamera.CFrame.RightVector end
+        if UIS:IsKeyDown(Enum.KeyCode.Space) then dir += Vector3.new(0,1,0) end
+        if UIS:IsKeyDown(Enum.KeyCode.LeftShift) then dir -= Vector3.new(0,1,0) end
+        hrp2.AssemblyLinearVelocity = Vector3.zero
+        if dir.Magnitude > 0 then
+            hrp2.CFrame = hrp2.CFrame + dir.Unit * getgenv().FischHub.flySpeed * dt
+        end
+    end)
+end
+
+local function stopFly()
+    if flyConn then flyConn:Disconnect(); flyConn = nil end
+    local c = LP.Character
+    local h = c and c:FindFirstChildOfClass("Humanoid")
+    if h then h.PlatformStand = false end
+end
+
+-- ===== ANTI-AFK =====
+task.spawn(function()
+    while task.wait(60) do
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton2(Vector2.new())
+        end)
+    end
+end)
+
+-- ===== UI =====
+local Window = Rayfield:CreateWindow({
+    Name = "Fisch Hub v6.2",
+    LoadingTitle = "fisch hub v6.2",
+    LoadingSubtitle = "post-catch wait edition",
+    ConfigurationSaving = {Enabled = true, FolderName = "FischHub", FileName = "v6"},
+    KeySystem = false,
+})
+
+local Main = Window:CreateTab("main", 4483362458)
+local Visual = Window:CreateTab("visual", 4483362458)
+local Move = Window:CreateTab("movement", 4483362458)
+local Debug = Window:CreateTab("debug", 4483362458)
+
+Main:CreateToggle({Name = "Auto Fish", CurrentValue = false, Flag = "autoFish",
+    Callback = function(v) setAutoFish(v) end})
+Main:CreateDropdown({Name = "Catch Speed", Options = {"Adaptive","Fast"}, CurrentOption = {"Adaptive"},
+    Callback = function(opt)
+        getgenv().FischHub.catchSpeed = type(opt) == "table" and opt[1] or opt
+    end})
+Main:CreateSlider({Name = "Cast Power", Range = {10,100}, Increment = 1, Suffix = "%",
+    CurrentValue = 85, Flag = "castPower",
+    Callback = function(v) getgenv().FischHub.castPower = v end})
+Main:CreateSlider({Name = "Post Catch Delay", Range = {0,6}, Increment = 0.1, Suffix = "s",
+    CurrentValue = 2.0, Flag = "postCatchDelay",
+    Callback = function(v) getgenv().FischHub.postCatchDelay = v end})
+Main:CreateToggle({Name = "Dismiss Catch Popup", CurrentValue = true, Flag = "dismissCatch",
+    Callback = function(v) getgenv().FischHub.dismissCatch = v end})
+Main:CreateToggle({Name = "Auto Equip Best Rod", CurrentValue = false, Flag = "autoEquip",
+    Callback = function(v) setAutoEquip(v) end})
+Main:CreateToggle({Name = "Anti Stuck", CurrentValue = true, Flag = "antiStuck",
+    Callback = function(v) getgenv().FischHub.antiStuck = v end})
+Main:CreateSlider({Name = "Anti Stuck Seconds", Range = {8,40}, Increment = 1, Suffix = "s",
+    CurrentValue = 18, Flag = "antiStuckSec",
+    Callback = function(v) getgenv().FischHub.antiStuckSeconds = v end})
+Main:CreateToggle({Name = "Auto Sell All", CurrentValue = false, Flag = "autoSell",
+    Callback = function(v) getgenv().FischHub.autoSell = v end})
+Main:CreateSlider({Name = "Sell Delay", Range = {5,60}, Increment = 1, Suffix = "s",
+    CurrentValue = 15, Flag = "sellDelay",
+    Callback = function(v) getgenv().FischHub.sellDelay = v end})
+Main:CreateButton({Name = "Sell All Now", Callback = function() sellAll() end})
+
+Visual:CreateToggle({Name = "ESP Targets", CurrentValue = false, Flag = "esp",
+    Callback = function(v)
+        getgenv().FischHub.esp = v
+        if not v then clearESP() end
+    end})
+
+Move:CreateToggle({Name = "Fly", CurrentValue = false, Flag = "fly",
+    Callback = function(v)
+        getgenv().FischHub.fly = v
+        if v then startFly() else stopFly() end
+    end})
+Move:CreateSlider({Name = "Fly Speed", Range = {20,200}, Increment = 5,
+    CurrentValue = 60, Flag = "flySpeed",
+    Callback = function(v) getgenv().FischHub.flySpeed = v end})
+Move:CreateSlider({Name = "WalkSpeed", Range = {16,200}, Increment = 2,
+    CurrentValue = 16, Flag = "speed",
+    Callback = function(v) getgenv().FischHub.speed = v end})
+
+Debug:CreateButton({Name = "Print Owned Rods", Callback = function()
+    print("[FischHub] owned rods:", table.concat(getOwnedRods(), ", "))
+    print("[FischHub] best rod:", tostring(findBestRod()))
+end})
+Debug:CreateButton({Name = "Print RodState Keys", Callback = function()
+    for k, v in pairs(RodState) do print("[FischHub] RodState", k, v) end
+end})
+Debug:CreateButton({Name = "Test Sell", Callback = function() sellAll() end})
+Debug:CreateButton({Name = "Print Status", Callback = function()
+    print("[FischHub] phase:", Runtime.phase, "method:", Runtime.method,
+        "catchFinishedAt:", Runtime.catchFinishedAt, "rodState:", tostring(getLiveRodState()))
+end})
+
+task.spawn(function()
+    while task.wait(0.5) do
+        if State.autoFish then
+            pcall(function()
+                Window:SetTitle("Fisch Hub v6.2  |  " .. Runtime.phase)
+            end)
+        end
+    end
+end)
+
+Rayfield:LoadConfiguration()
+print("[FischHub v6.2] loaded")
